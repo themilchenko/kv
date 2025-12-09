@@ -4,12 +4,10 @@ package httpd
 
 import (
 	"encoding/json"
-	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
-	"strings"
+	"strconv"
 
 	store "github.com/themilchenko/kv/internal/storage"
 )
@@ -18,6 +16,9 @@ import (
 type Store interface {
 	// Get returns the value for the given key.
 	Get(key string) (string, error)
+
+	// GetAll returns all keys ordered by key id and limited with limit parameter.
+	GetAll(limit uint64) map[string]string
 
 	// Set sets the value for the given key, via distributed consensus.
 	Set(key, value string) error
@@ -30,6 +31,9 @@ type Store interface {
 
 	// Show who is me, the leader, and followers
 	Status() (store.StoreStatus, error)
+
+	// IsActive returns if the actual cluster is active.
+	IsClusterActive() bool
 }
 
 // Service provides HTTP service.
@@ -50,8 +54,17 @@ func New(addr string, store Store) *Service {
 
 // Start starts the service.
 func (s *Service) Start() error {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /join", s.handleJoin)
+	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /keys", s.handleKeysGet)
+	mux.HandleFunc("GET /key/{name}", s.handleKeyGet)
+	mux.HandleFunc("DELETE /key/{name}", requireActiveCluster(s.store, s.handleKeyDelete))
+	mux.HandleFunc("POST /key", requireActiveCluster(s.store, s.handleKeyPost))
+
 	server := http.Server{
-		Handler: s,
+		Handler: mux,
 	}
 
 	ln, err := net.Listen("tcp", s.addr)
@@ -59,8 +72,6 @@ func (s *Service) Start() error {
 		return err
 	}
 	s.ln = ln
-
-	http.Handle("/", s)
 
 	go func() {
 		err := server.Serve(s.ln)
@@ -75,19 +86,6 @@ func (s *Service) Start() error {
 // Close closes the service.
 func (s *Service) Close() {
 	s.ln.Close()
-}
-
-// ServeHTTP allows Service to serve HTTP requests.
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/key") {
-		s.handleKeyRequest(w, r)
-	} else if r.URL.Path == "/join" {
-		s.handleJoin(w, r)
-	} else if r.URL.Path == "/status" {
-		s.handleStatus(w, r)
-	} else {
-		w.WriteHeader(http.StatusNotFound)
-	}
 }
 
 func (s *Service) handleJoin(w http.ResponseWriter, r *http.Request) {
@@ -148,67 +146,81 @@ func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Service) handleKeyRequest(w http.ResponseWriter, r *http.Request) {
-	getKey := func() string {
-		parts := strings.Split(r.URL.Path, "/")
-		if len(parts) != 3 {
-			return ""
+func (s *Service) handleKeysGet(w http.ResponseWriter, r *http.Request) {
+	qLimit := r.URL.Query().Get("limit")
+	var limit uint64 = 0
+
+	if qLimit != "" {
+		parsed, err := strconv.ParseUint(qLimit, 10, 64)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
-		return parts[2]
+
+		limit = parsed
 	}
 
-	switch r.Method {
-	case "GET":
-		k := getKey()
-		if k == "" {
-			w.WriteHeader(http.StatusBadRequest)
-		}
-		v, err := s.store.Get(k)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
+	json.NewEncoder(w).Encode(s.store.GetAll(limit))
+}
 
-		b, err := json.Marshal(map[string]string{k: v})
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		io.WriteString(w, string(b))
-
-	case "POST":
-		// Read the value from the POST body.
-		m := map[string]string{}
-		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		for k, v := range m {
-			if err := s.store.Set(k, v); err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-		}
-
-	case "DELETE":
-		k := getKey()
-		fmt.Println(k)
-		if k == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if err := s.store.Delete(k); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
+func (s *Service) handleKeyGet(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("name")
+	if key == "" {
+		http.Error(w, "missing key", http.StatusBadRequest)
+		return
 	}
-	return
+
+	value, err := s.store.Get(key)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	json.NewEncoder(w).Encode(map[string]string{key: value})
+}
+
+func (s *Service) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("name")
+	if key == "" {
+		http.Error(w, "missing key", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.store.Delete(key); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+}
+
+func (s *Service) handleKeyPost(w http.ResponseWriter, r *http.Request) {
+	m := map[string]string{}
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+
+	for k, v := range m {
+		if err := s.store.Set(k, v); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 }
 
 // Addr returns the address on which the Service is listening
 func (s *Service) Addr() net.Addr {
 	return s.ln.Addr()
+}
+
+func (s *Service) IsClusterActive() bool {
+	return s.store.IsClusterActive()
+}
+
+func requireActiveCluster(store Store, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !store.IsClusterActive() {
+			http.Error(w, "cluster not active (not leader)", http.StatusServiceUnavailable)
+			return
+		}
+		next(w, r)
+	}
 }

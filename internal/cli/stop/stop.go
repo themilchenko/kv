@@ -39,7 +39,7 @@ func Cmd(cfg **config.Config, _ *string) *cobra.Command {
 				if n.Alias == c.Leader {
 					continue
 				}
-				dataDir := filepath.Join(c.DataDir, n.Alias)
+				dataDir := filepath.Join(c.DataDir, c.ClusterName, n.Alias)
 				pid, err := readPID(dataDir)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "warning: %v\n", err)
@@ -66,7 +66,7 @@ func Cmd(cfg **config.Config, _ *string) *cobra.Command {
 				}
 			}
 			if leaderNode != nil {
-				dataDir := filepath.Join(c.DataDir, leaderNode.Alias)
+				dataDir := filepath.Join(c.DataDir, c.ClusterName, leaderNode.Alias)
 				pid, err := readPID(dataDir)
 				if err != nil {
 					return err

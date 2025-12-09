@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/themilchenko/kv/internal/config"
@@ -26,7 +27,9 @@ func savePID(dataDir string, pid int) error {
 }
 
 func startNode(cfg *config.Config, node *config.Node) error {
-	dataDir := filepath.Join(cfg.DataDir, node.Alias)
+	clusterDir := filepath.Join(cfg.DataDir, cfg.ClusterName)
+
+	dataDir := filepath.Join(clusterDir, node.Alias)
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("cannot create data dir %s: %w", dataDir, err)
 	}
@@ -41,15 +44,26 @@ func startNode(cfg *config.Config, node *config.Node) error {
 
 	var cmd *exec.Cmd
 
+	args := []string{
+		"-id", node.Alias,
+		"-haddr", node.HttpAddress,
+		"-raddr", node.RpcAddress,
+		"-gaddr", node.GrpcAddress,
+		"-follow-nodes", strings.Join(cfg.FollowList, ","),
+		"-cluster-name", cfg.ClusterName,
+		"-etcd", cfg.Etcd,
+	}
+
+	if cfg.ClusterStatus == config.Active {
+		args = append(args, "-active")
+	}
+
 	if node.Alias == cfg.Leader {
 		log.Printf("Starting leader %q...", node.Alias)
 
-		cmd = exec.Command(bin,
-			"-id", node.Alias,
-			"-haddr", node.HttpAddress,
-			"-raddr", node.RpcAddress,
-			dataDir,
-		)
+		args = append(args, dataDir)
+
+		cmd = exec.Command(bin, args...)
 	} else {
 		log.Printf("Starting follower %q...", node.Alias)
 
@@ -62,13 +76,9 @@ func startNode(cfg *config.Config, node *config.Node) error {
 			}
 		}
 
-		cmd = exec.Command(bin,
-			"-id", node.Alias,
-			"-haddr", node.HttpAddress,
-			"-raddr", node.RpcAddress,
-			"-join", leaderHttpAddr,
-			dataDir,
-		)
+		args = append(args, "-join", leaderHttpAddr, dataDir)
+
+		cmd = exec.Command(bin, args...)
 	}
 
 	cmd.Stdout = f
@@ -109,6 +119,7 @@ func Cmd(cfg **config.Config, binPath *string) *cobra.Command {
 				return fmt.Errorf("leader %s not in cluster", c.Leader)
 			}
 
+			leaderNode.FollowList = c.FollowList
 			if err := startNode(c, leaderNode); err != nil {
 				return err
 			}
@@ -120,6 +131,7 @@ func Cmd(cfg **config.Config, binPath *string) *cobra.Command {
 					continue
 				}
 
+				n.FollowList = c.FollowList
 				if err := startNode(c, n); err != nil {
 					return err
 				}

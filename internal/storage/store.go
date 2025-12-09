@@ -10,25 +10,26 @@ package storage
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"maps"
 	"net"
 	"os"
-	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
-	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
+	"github.com/hashicorp/raft-wal"
+	pb "github.com/themilchenko/kv/proto"
 )
 
 const (
-	retainSnapshotCount = 2
-	raftTimeout         = 10 * time.Second
+	retainSnapshotCount        = 2
+	raftTimeout                = 10 * time.Second
+	defaultLimitSize    uint64 = 10
 )
 
-type command struct {
+type Command struct {
 	Op    string `json:"op,omitempty"`
 	Key   string `json:"key,omitempty"`
 	Value string `json:"value,omitempty"`
@@ -47,27 +48,73 @@ type StoreStatus struct {
 	Followers []Node `json:"followers"`
 }
 
+type StoreOpts struct {
+	ClusterAcitve bool
+	SnapDir       string
+	WalDir        string
+	RaftBind      string
+	GrpcBind      string
+}
+
 // Store is a simple key-value store, where all changes are made via Raft consensus.
 type Store struct {
-	RaftDir  string
-	RaftBind string
-	inmem    bool
-
 	mu sync.Mutex
-	m  map[string]string // The key-value store for the system.
 
-	raft *raft.Raft // The consensus mechanism
+	opts StoreOpts
+
+	// m is a key-value store for the system.
+	m map[string]string
+
+	// lastApplied stores last applied index from source cluster.
+	LastApplied uint64
+
+	// raft is the consensus mechanism.
+	raft *raft.Raft
+
+	Snapshots *raft.FileSnapshotStore
+	Wal       *wal.WAL
+
+	clusterActive bool
 
 	logger *log.Logger
 }
 
 // New returns a new Store.
-func New(inmem bool) *Store {
+func New(opts StoreOpts) *Store {
 	return &Store{
-		m:      make(map[string]string),
-		inmem:  inmem,
-		logger: log.New(os.Stderr, "[store] ", log.LstdFlags),
+		clusterActive: opts.ClusterAcitve,
+		opts:          opts,
+		m:             make(map[string]string),
+		logger:        log.New(os.Stderr, "[store] ", log.LstdFlags),
 	}
+}
+
+func (s *Store) LeaderCh() <-chan bool {
+	return s.raft.LeaderCh()
+}
+
+func (s *Store) IsClusterActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.clusterActive
+}
+
+func (s *Store) SetClusterActive(active bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	if s.clusterActive != active {
+		s.logger.Printf("cluster active state changed: %v -> %v", !active, active)
+		changed = true
+	}
+	s.clusterActive = active
+	return changed
+}
+
+func (s *Store) LastAppliedIndex() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.LastApplied
 }
 
 // Open opens the store. If enableSingle is set, and there are no existing peers,
@@ -79,44 +126,39 @@ func (s *Store) Open(enableSingle bool, localID string) error {
 	config.LocalID = raft.ServerID(localID)
 
 	// Setup Raft communication.
-	addr, err := net.ResolveTCPAddr("tcp", s.RaftBind)
+	addr, err := net.ResolveTCPAddr("tcp", s.opts.RaftBind)
 	if err != nil {
 		return err
 	}
-	transport, err := raft.NewTCPTransport(s.RaftBind, addr, 3, 10*time.Second, os.Stderr)
+	transport, err := raft.NewTCPTransport(s.opts.RaftBind, addr, 3, 10*time.Second, os.Stderr)
 	if err != nil {
 		return err
 	}
 
 	// Create the snapshot store. This allows the Raft to truncate the log.
-	snapshots, err := raft.NewFileSnapshotStore(s.RaftDir, retainSnapshotCount, os.Stderr)
+	snapshots, err := raft.NewFileSnapshotStore(s.opts.SnapDir, retainSnapshotCount, os.Stderr)
 	if err != nil {
 		return fmt.Errorf("file snapshot store: %s", err)
 	}
+	s.Snapshots = snapshots
 
-	// Create the log store and stable store.
-	var logStore raft.LogStore
-	var stableStore raft.StableStore
-	if s.inmem {
-		logStore = raft.NewInmemStore()
-		stableStore = raft.NewInmemStore()
-	} else {
-		boltDB, err := raftboltdb.New(raftboltdb.Options{
-			Path: filepath.Join(s.RaftDir, "raft.db"),
-		})
-		if err != nil {
-			return fmt.Errorf("new bbolt store: %s", err)
-		}
-		logStore = boltDB
-		stableStore = boltDB
+	// Create WAL store.
+	wal, err := wal.Open(s.opts.WalDir)
+	if err != nil {
+		return fmt.Errorf("failed to create wal store: %w", err)
 	}
+	s.Wal = wal
 
 	// Instantiate the Raft systems.
-	ra, err := raft.NewRaft(config, (*fsm)(s), logStore, stableStore, snapshots, transport)
+	r, err := raft.NewRaft(config, (*fsm)(s), wal, wal, snapshots, transport)
 	if err != nil {
 		return fmt.Errorf("new raft: %s", err)
 	}
-	s.raft = ra
+	s.raft = r
+
+	if err := s.loadLastApplied(); err != nil {
+		s.logger.Printf("no previous last_applied found: %v", err)
+	}
 
 	if enableSingle {
 		configuration := raft.Configuration{
@@ -127,7 +169,9 @@ func (s *Store) Open(enableSingle bool, localID string) error {
 				},
 			},
 		}
-		ra.BootstrapCluster(configuration)
+		if err := r.BootstrapCluster(configuration).Error(); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -140,13 +184,39 @@ func (s *Store) Get(key string) (string, error) {
 	return s.m[key], nil
 }
 
+func (s *Store) GetAll(limit uint64) map[string]string {
+	if limit == 0 {
+		limit = defaultLimitSize
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	collected := slices.Collect(maps.Keys(s.m))
+	slices.Sort(collected)
+
+	res := make(map[string]string, limit)
+
+	var cur uint64 = 0
+	for _, v := range collected {
+		if cur == limit {
+			break
+		}
+
+		res[v] = s.m[v]
+		cur++
+	}
+
+	return res
+}
+
 // Set sets the value for the given key.
 func (s *Store) Set(key, value string) error {
 	if s.raft.State() != raft.Leader {
 		return fmt.Errorf("not leader")
 	}
 
-	c := &command{
+	c := &Command{
 		Op:    "set",
 		Key:   key,
 		Value: value,
@@ -166,7 +236,7 @@ func (s *Store) Delete(key string) error {
 		return fmt.Errorf("not leader")
 	}
 
-	c := &command{
+	c := &Command{
 		Op:  "delete",
 		Key: key,
 	}
@@ -216,6 +286,10 @@ func (s *Store) Join(nodeID, addr string) error {
 	return nil
 }
 
+func (s *Store) IsLeader() bool {
+	return s.raft.State() == raft.Leader
+}
+
 // Status returns information about the Store.
 func (s *Store) Status() (StoreStatus, error) {
 	leaderServerAddr, leaderId := s.raft.LeaderWithID()
@@ -227,7 +301,7 @@ func (s *Store) Status() (StoreStatus, error) {
 	servers := s.raft.GetConfiguration().Configuration().Servers
 	followers := []Node{}
 	me := Node{
-		Address: s.RaftBind,
+		Address: s.opts.RaftBind,
 	}
 	for _, server := range servers {
 		if server.ID != leaderId {
@@ -237,7 +311,7 @@ func (s *Store) Status() (StoreStatus, error) {
 			})
 		}
 
-		if string(server.Address) == s.RaftBind {
+		if string(server.Address) == s.opts.RaftBind {
 			me = Node{
 				ID:      string(server.ID),
 				Address: string(server.Address),
@@ -254,89 +328,51 @@ func (s *Store) Status() (StoreStatus, error) {
 	return status, nil
 }
 
-type fsm Store
-
-// Apply applies a Raft log entry to the key-value store.
-func (f *fsm) Apply(l *raft.Log) any {
-	var c command
-	if err := json.Unmarshal(l.Data, &c); err != nil {
-		panic(fmt.Sprintf("failed to unmarshal command: %s", err.Error()))
+func (s *Store) Apply(event *pb.Event) error {
+	if err := s.raft.Apply(event.Data, raftTimeout).Error(); err != nil {
+		return fmt.Errorf("failed to apply data (id: %s): %w", event.Id, err)
 	}
 
-	switch c.Op {
-	case "set":
-		return f.applySet(c.Key, c.Value)
-	case "delete":
-		return f.applyDelete(c.Key)
-	default:
-		panic(fmt.Sprintf("unrecognized command op: %s", c.Op))
+	s.LastApplied = event.Index
+	if err := s.persistLastApplied(); err != nil {
+		s.logger.Printf("failed to persist last_applied: %v", err)
 	}
+
+	return nil
 }
 
-// Snapshot returns a snapshot of the key-value store.
-func (f *fsm) Snapshot() (raft.FSMSnapshot, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	// Clone the map.
-	o := make(map[string]string)
-	maps.Copy(o, f.m)
-
-	return &fsmSnapshot{store: o}, nil
+func (s *Store) lastAppliedPath() string {
+	return fmt.Sprintf("%s/last_applied.json", s.opts.WalDir)
 }
 
-// Restore stores the key-value store to a previous state.
-func (f *fsm) Restore(rc io.ReadCloser) error {
-	o := make(map[string]string)
-	if err := json.NewDecoder(rc).Decode(&o); err != nil {
+func (s *Store) persistLastApplied() error {
+	path := s.lastAppliedPath()
+	data, err := json.Marshal(map[string]uint64{"last_applied": s.LastApplied})
+	if err != nil {
 		return err
 	}
-
-	// Set the state from the snapshot, no lock required according to
-	// Hashicorp docs.
-	f.m = o
-	return nil
+	return os.WriteFile(path, data, 0o644)
 }
 
-func (f *fsm) applySet(key, value string) any {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.m[key] = value
-	return nil
-}
-
-func (f *fsm) applyDelete(key string) any {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.m, key)
-	return nil
-}
-
-type fsmSnapshot struct {
-	store map[string]string
-}
-
-func (f *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
-	err := func() error {
-		// Encode data.
-		b, err := json.Marshal(f.store)
-		if err != nil {
-			return err
-		}
-
-		// Write data to sink.
-		if _, err := sink.Write(b); err != nil {
-			return err
-		}
-
-		// Close the sink.
-		return sink.Close()
-	}()
+func (s *Store) loadLastApplied() error {
+	path := s.lastAppliedPath()
+	data, err := os.ReadFile(path)
 	if err != nil {
-		sink.Cancel()
+		if os.IsNotExist(err) {
+			// Первый запуск — файла ещё нет, просто пропускаем без ошибки.
+			s.logger.Printf("no last_applied file found, starting from index 0")
+			s.LastApplied = 0
+			return nil
+		}
+		return fmt.Errorf("failed to read last_applied file: %w", err)
 	}
 
-	return err
-}
+	var v map[string]uint64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("failed to unmarshal last_applied file: %w", err)
+	}
 
-func (f *fsmSnapshot) Release() {}
+	s.LastApplied = v["last_applied"]
+	s.logger.Printf("loaded last_applied index: %d", s.LastApplied)
+	return nil
+}
